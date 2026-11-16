@@ -1,0 +1,13 @@
+# Personal TikTok exports — never commit these
+user_data*.json
+*.zip
+data/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
