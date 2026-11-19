@@ -14,6 +14,7 @@ from typing import Any
 from lostknowledge.db import utcnow
 from lostknowledge.models import Stage
 from lostknowledge.pipeline.errors import ErrorKind, StageError, classify_ytdlp_error
+from lostknowledge.pipeline.ytdlp import BrowserCookies, base_params
 
 FetchInfo = Callable[[str], dict[str, Any]]
 
@@ -22,26 +23,10 @@ _DROP_KEYS = {"formats", "requested_formats", "http_headers", "thumbnails", "_fo
 _HASHTAG_RE = re.compile(r"#([^\s#]+)")
 
 
-class _SilentLogger:
-    """yt-dlp prints ERROR lines to stderr even with quiet=True; we report errors ourselves."""
-
-    def debug(self, msg: str) -> None: ...
-    def info(self, msg: str) -> None: ...
-    def warning(self, msg: str) -> None: ...
-    def error(self, msg: str) -> None: ...
-
-
-def ytdlp_fetcher() -> FetchInfo:
+def ytdlp_fetcher(cookies: BrowserCookies | None = None) -> FetchInfo:
     import yt_dlp
 
-    ydl = yt_dlp.YoutubeDL({
-        "logger": _SilentLogger(),
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "noprogress": True,
-        "socket_timeout": 30,
-    })
+    ydl = yt_dlp.YoutubeDL({**base_params(cookies), "skip_download": True})
 
     def fetch(url: str) -> dict[str, Any]:
         try:
@@ -84,14 +69,16 @@ class MetadataStage:
     stage = Stage.METADATA
     network = True
 
-    def __init__(self, raw_dir: Path, fetch: FetchInfo | None = None):
+    def __init__(self, raw_dir: Path, fetch: FetchInfo | None = None,
+                 cookies: BrowserCookies | None = None):
         self.raw_dir = raw_dir
         self._fetch = fetch
+        self.cookies = cookies
 
     @property
     def fetch(self) -> FetchInfo:
         if self._fetch is None:
-            self._fetch = ytdlp_fetcher()
+            self._fetch = ytdlp_fetcher(self.cookies)
         return self._fetch
 
     def prepare(self, video: sqlite3.Row) -> dict[str, Any]:

@@ -75,19 +75,65 @@ def sync(
     quiet: Annotated[bool, typer.Option("--quiet", "-q", help="Only print the summary.")] = False,
     home: HomeOpt = None,
 ) -> None:
-    """Fetch details for pending videos and index them. Safe to stop and resume."""
+    """Fetch details, download, transcribe and index pending videos. Safe to stop and resume.
+
+    Stages run in order: metadata (all saves) → media → transcribe (lists set in
+    config.toml, default favorites) → index.
+    """
     from lostknowledge.pipeline.index import IndexStage
+    from lostknowledge.pipeline.media import MediaStage
     from lostknowledge.pipeline.metadata import MetadataStage
-    from lostknowledge.pipeline.runner import RunConfig, Runner
+    from lostknowledge.pipeline.runner import RunConfig, Runner, plan_media
+    from lostknowledge.pipeline.transcribe import TranscribeStage, transcription_available
+    from lostknowledge.settings import Settings, SettingsError
 
     cfg, conn = _open(home)
+    try:
+        settings = Settings.load(cfg.home)
+    except SettingsError as e:
+        typer.secho(f"Error in config: {e}", fg="red", err=True)
+        raise typer.Exit(1)
+    from lostknowledge.pipeline.ytdlp import CookieError, check_browser_cookies, parse_browser_spec
+
+    try:
+        cookies = parse_browser_spec(settings.cookies_from_browser)
+    except ValueError as e:
+        typer.secho(f"Error in config: tiktok.cookies_from_browser: {e}", fg="red", err=True)
+        raise typer.Exit(1)
+    if cookies and stage is not None and not {Stage.METADATA, Stage.MEDIA} & set(stage):
+        cookies = None  # local-only run; don't touch the browser
+    if cookies:
+        try:
+            logged_in = check_browser_cookies(cookies)
+        except CookieError as e:
+            typer.secho(f"Error: {e}\nFix access, or remove tiktok.cookies_from_browser from config.toml.",
+                        fg="red", err=True)
+            raise typer.Exit(1)
+        if logged_in:
+            typer.echo(f"Using your TikTok login from {cookies[0]}.")
+        else:
+            typer.secho(f"No TikTok login found in {cookies[0]}; age-restricted posts will still fail. "
+                        "Log in to tiktok.com in that browser first.", fg="yellow")
+
+    handlers = [MetadataStage(cfg.raw_dir, cookies=cookies),
+                MediaStage(cfg.home, settings.media_max_res, cookies=cookies), IndexStage()]
+    if transcription_available():
+        handlers.append(TranscribeStage(cfg.home, settings.transcribe_model,
+                                        settings.transcribe_device, settings.transcribe_language))
+    elif stage is None or Stage.TRANSCRIBE in stage:
+        typer.secho("Transcription is off: install it with `uv sync --extra transcribe`.", fg="yellow")
+
+    def planner(s: Stage) -> int:
+        return plan_media(conn, settings.media_lists) if s is Stage.MEDIA else 0
+
     try:
         with sync_lock(cfg.home):
             runner = Runner(
                 conn,
-                [MetadataStage(cfg.raw_dir), IndexStage()],
+                handlers,
                 RunConfig(base_delay=delay),
                 log=(lambda _m: None) if quiet else typer.echo,
+                planner=planner,
             )
             if n := runner.recover():
                 typer.echo(f"Recovered {n} item(s) left running by an interrupted sync.")
@@ -98,7 +144,12 @@ def sync(
 
     done = ", ".join(f"{k} {v}" for k, v in stats.done.items()) or "nothing"
     typer.echo(f"\nDone: {done}.  Unavailable: {stats.unavailable + stats.permanent}.  "
-               f"Retry later: {stats.retry_later}.  Gave up: {stats.gave_up}.")
+               f"Retry later: {stats.retry_later}.  Gave up: {stats.gave_up}."
+               + (f"  Login required: {stats.login_required}." if stats.login_required else ""))
+    if stats.login_required and not cookies:
+        typer.secho("Some posts are age-restricted. To fetch them with your own TikTok login, set "
+                    "tiktok.cookies_from_browser in config.toml, then run `lk retry --login-required`.",
+                    fg="yellow")
     if stats.stopped:
         typer.secho(f"Stopped: {stats.stopped}", fg="yellow")
         if stats.stopped != "interrupted":
@@ -133,12 +184,16 @@ def search_cmd(
     if not hits:
         typer.echo("No matches.")
         return
+    cfg = Config.load(home)
     for i, h in enumerate(hits, 1):
         when = (h.saved_at or "")[:10]
         tag = "" if h.availability != "unavailable" else "  (unavailable)"
-        typer.secho(f"{i:>2}. @{h.author or '?'}  · {when} · {', '.join(h.lists)}{tag}", bold=True)
+        at = f" · said at {int(h.at_seconds) // 60}:{int(h.at_seconds) % 60:02d}" if h.at_seconds is not None else ""
+        typer.secho(f"{i:>2}. @{h.author or '?'}  · {when} · {', '.join(h.lists)}{at}{tag}", bold=True)
         typer.echo(f"    {h.snippet}")
         typer.secho(f"    {h.url}", fg="cyan")
+        if h.media_path:
+            typer.secho(f"    {cfg.home / h.media_path}", dim=True)
 
 
 @app.command()
@@ -157,11 +212,16 @@ def show(video_id: str, home: HomeOpt = None) -> None:
     for s in conn.execute("SELECT * FROM stage_status WHERE video_id = ? ORDER BY stage", (video_id,)):
         err = f" — {s['last_error']}" if s["last_error"] else ""
         typer.echo(f"{s['stage']:>14}: {s['state']} (attempts {s['attempts']}){err}")
+    t = conn.execute("SELECT * FROM transcripts WHERE video_id = ?", (video_id,)).fetchone()
+    if t:
+        typer.echo(f"{'transcript':>14}: [{t['language'] or '?'}, {t['model']}]")
+        typer.echo(f"{'':>16}{t['text'] or '(no speech)'}")
 
 
 @app.command()
 def retry(
-    permanent: Annotated[bool, typer.Option(help="Also retry videos marked unavailable/private.")] = False,
+    permanent: Annotated[bool, typer.Option(help="Also retry videos marked unavailable, private or login-required.")] = False,
+    login_required: Annotated[bool, typer.Option(help="Only retry age-restricted posts (after setting up cookies).")] = False,
     stage: Annotated[Optional[Stage], typer.Option()] = None,
     home: HomeOpt = None,
 ) -> None:
@@ -169,7 +229,7 @@ def retry(
     from lostknowledge.pipeline.runner import retry_failed
 
     _, conn = _open(home)
-    n = retry_failed(conn, stage, include_permanent=permanent)
+    n = retry_failed(conn, stage, include_permanent=permanent, login_required_only=login_required)
     typer.echo(f"Re-queued {n} item(s). Run `lk sync`.")
 
 
@@ -192,6 +252,9 @@ def status(home: HomeOpt = None) -> None:
     typer.echo(f"Archive: {cfg.home}  ({s.disk_bytes / 1e6:.1f} MB)")
     typer.echo(f"Videos:  {s.videos}   searchable: {s.searchable}   "
                + "   ".join(f"{k}: {v}" for k, v in sorted(s.availability.items())))
+    if s.media_files or s.transcripts:
+        typer.echo(f"Media:   {s.media_files} downloaded ({s.media_bytes / 1e9:.2f} GB)   "
+                   f"transcripts: {s.transcripts}")
     for name, n in s.lists.items():
         typer.echo(f"  {name:<10} {n:>6}")
     if s.in_multiple_lists:

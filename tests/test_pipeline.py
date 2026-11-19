@@ -65,6 +65,11 @@ def states(conn, stage="metadata"):
     ("ERROR: Unable to download webpage: HTTP Error 429: Too Many Requests", ErrorKind.TRANSIENT),
     ("ERROR: Unable to download webpage: <urlopen error timed out>", ErrorKind.TRANSIENT),
     ("ERROR: [TikTok] 1: Unable to extract universal data for rehydration", ErrorKind.TRANSIENT),
+    ("ERROR: Unable to download webpage: Failed to perform, curl: (6) Could not resolve host: www.tiktok.com "
+     "(Could not contact DNS servers)", ErrorKind.OFFLINE),
+    ("ERROR: <urlopen error [Errno 8] nodename nor servname provided, or not known>", ErrorKind.OFFLINE),
+    ("ERROR: [TikTok] 1: This post may not be comfortable for some audiences. Log in for access. "
+     "Use --cookies-from-browser", ErrorKind.LOGIN_REQUIRED),
 ])
 def test_classify(msg, kind):
     assert classify_ytdlp_error(msg).kind is kind
@@ -74,6 +79,21 @@ def test_message_is_trimmed():
     e = classify_ytdlp_error("ERROR: [TikTok] 7111111111111111111: Video not available, status code 10240; "
                              "please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out")
     assert str(e) == "Video not available, status code 10240"
+
+
+def test_ansi_codes_are_stripped():
+    e = classify_ytdlp_error("\x1b[0;31mERROR:\x1b[0m [TikTok] 7111111111111111111: You do not have permission to view this post")
+    assert e.kind is ErrorKind.PERMANENT
+    assert str(e) == "You do not have permission to view this post"
+
+
+def test_index_runs_after_each_stage_and_on_interrupt(cfg, imported):
+    fetch = FakeFetch({FAV_OLD: KeyboardInterrupt()})
+    stats = make_runner(imported, cfg, fetch)[0].run()
+    assert stats.stopped == "interrupted"
+    # the two videos fetched before Ctrl-C are already searchable
+    assert stats.done == {"metadata": 2, "index": 2}
+    assert imported.execute("SELECT COUNT(*) FROM search").fetchone()[0] == 2
 
 
 def test_rate_limit_flag():
@@ -239,3 +259,35 @@ def test_failed_apply_rolls_back(cfg, imported, monkeypatch):
     r.run(stages=["metadata"], limit=1)
     assert imported.execute("SELECT caption FROM videos WHERE video_id=?", (FAV_NEW,)).fetchone()[0] is None
     assert states(imported)[FAV_NEW] == ("pending", "transient")
+
+
+def test_limit_does_not_apply_to_index(cfg, imported):
+    stats = make_runner(imported, cfg, FakeFetch())[0].run(limit=2)
+    assert stats.done == {"metadata": 2, "index": 2}
+    stats = make_runner(imported, cfg, FakeFetch())[0].run(stages=["index"], limit=1)
+    assert stats.done == {}
+    imported.execute("UPDATE stage_status SET state='pending' WHERE stage='index'")
+    assert make_runner(imported, cfg, FakeFetch())[0].run(stages=["index"], limit=1).done == {"index": 2}
+
+
+def test_offline_stops_without_burning_attempts(cfg, imported):
+    offline = StageError(ErrorKind.OFFLINE, "No internet connection")
+    fetch = FakeFetch({FAV_MID: offline})
+    stats = make_runner(imported, cfg, fetch)[0].run()
+    assert "No internet" in stats.stopped
+    row = imported.execute("SELECT state, attempts FROM stage_status WHERE video_id=? AND stage='metadata'", (FAV_MID,)).fetchone()
+    assert tuple(row) == ("pending", 0)
+    assert fetch.calls == [FAV_NEW, FAV_MID]
+    # the one fetched before going offline is still searchable
+    assert imported.execute("SELECT COUNT(*) FROM search").fetchone()[0] == 1
+
+
+def test_login_required_fails_fast_without_marking_gone(cfg, imported):
+    fetch = FakeFetch({FAV_MID: StageError(ErrorKind.LOGIN_REQUIRED, "Age-restricted")})
+    stats = make_runner(imported, cfg, fetch)[0].run()
+    assert stats.login_required == 1 and stats.stopped is None
+    assert states(imported)[FAV_MID] == ("failed", "login_required")
+    assert fetch.calls.count(FAV_MID) == 1
+    assert imported.execute("SELECT availability FROM videos WHERE video_id=?", (FAV_MID,)).fetchone()[0] == "unknown"
+    assert retry_failed(imported) == 0
+    assert retry_failed(imported, include_permanent=True) == 1

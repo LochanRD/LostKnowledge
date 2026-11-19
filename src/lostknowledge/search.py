@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from dataclasses import dataclass
@@ -20,6 +21,27 @@ class Hit:
     lists: list[str]
     saved_at: str | None
     availability: str
+    thumb_path: str | None = None
+    media_path: str | None = None
+    at_seconds: float | None = None   # where in the video the words are spoken, if found in the transcript
+
+
+def find_timestamp(segments_json: str | None, query: str) -> float | None:
+    """Start time of the transcript segment that best matches the query words (prefix match)."""
+    if not segments_json:
+        return None
+    try:
+        segments = json.loads(segments_json)
+    except ValueError:
+        return None
+    words = [w.lower() for w in _TOKEN_RE.findall(query)]
+    best, best_score = None, 0
+    for seg in segments:
+        seg_words = [w.lower() for w in _TOKEN_RE.findall(seg.get("text", ""))]
+        score = sum(any(sw.startswith(w) for sw in seg_words) for w in words)
+        if score > best_score:
+            best, best_score = seg.get("start"), score
+    return best
 
 
 def to_fts_query(text: str) -> str:
@@ -55,7 +77,8 @@ def search(
     args.append(limit)
     rows = conn.execute(
         f"""
-        SELECT v.video_id, v.url, v.author, v.availability,
+        SELECT v.video_id, v.url, v.author, v.availability, v.thumb_path, v.media_path,
+               (SELECT segments FROM transcripts t WHERE t.video_id = v.video_id) AS segments,
                snippet(search, -1, '[', ']', '…', 16) AS snip,
                (SELECT group_concat(DISTINCT list) FROM saves WHERE video_id = v.video_id) AS lists,
                (SELECT MAX(saved_at) FROM saves WHERE video_id = v.video_id) AS saved_at
@@ -75,6 +98,9 @@ def search(
             lists=sorted((r["lists"] or "").split(",")) if r["lists"] else [],
             saved_at=r["saved_at"],
             availability=r["availability"],
+            thumb_path=r["thumb_path"],
+            media_path=r["media_path"],
+            at_seconds=None if raw else find_timestamp(r["segments"], query),
         )
         for r in rows
     ]

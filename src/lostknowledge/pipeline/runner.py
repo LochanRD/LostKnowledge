@@ -30,6 +30,7 @@ class Handler(Protocol):
     network: bool
 
     def prepare(self, video: sqlite3.Row) -> Any: ...
+    # Optional: `probe(video)`, a cheap reachability check used by the canary instead of prepare().
     def apply(self, conn: sqlite3.Connection, video: sqlite3.Row, payload: Any) -> list[Stage]: ...
 
 
@@ -55,6 +56,7 @@ class RunStats:
     permanent: int = 0
     retry_later: int = 0
     gave_up: int = 0
+    login_required: int = 0
     stopped: str | None = None
 
     def bump_done(self, stage: Stage) -> None:
@@ -79,6 +81,7 @@ class Runner:
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         log: Log = lambda _msg: None,
         rng: random.Random | None = None,
+        planner: Callable[[Stage], int] | None = None,
     ):
         self.conn = conn
         self.handlers = {h.stage: h for h in handlers}
@@ -87,6 +90,7 @@ class Runner:
         self.now = now
         self.log = log
         self.rng = rng or random.Random()
+        self.planner = planner
         self.stats = RunStats()
         self._penalty = 1.0
         self._last_network: float | None = None
@@ -112,13 +116,24 @@ class Runner:
         limit: int | None = None,
     ) -> RunStats:
         wanted = [s for s in PIPELINE_ORDER if s in self.handlers and (stages is None or s in set(stages))]
+        # Indexing is instant and local, so keep search current after every stage and on any
+        # stop, instead of only at the very end (a long run stopped midway would leave
+        # nothing searchable).
+        index = Stage.INDEX in wanted
         try:
             for stage in wanted:
                 self._run_stage(stage, lists, limit)
+                if index and stage is not Stage.INDEX:
+                    self._run_stage(Stage.INDEX, lists, None)
         except CircuitOpen as e:
             self.stats.stopped = str(e)
         except KeyboardInterrupt:
             self.stats.stopped = "interrupted"
+        if self.stats.stopped and index:
+            try:
+                self._run_stage(Stage.INDEX, lists, None)
+            except KeyboardInterrupt:
+                pass  # second Ctrl-C: really quit; the next sync indexes the rest
         return self.stats
 
     # ---- work selection -----------------------------------------------------
@@ -159,8 +174,10 @@ class Runner:
 
     def _run_stage(self, stage: Stage, lists: list[str] | None, limit: int | None) -> None:
         handler = self.handlers[stage]
+        if self.planner and (n := self.planner(stage)):
+            self.log(f"{stage}: queued {n} new")
         total = self._pending_count(stage, lists)
-        if limit:
+        if limit and stage is not Stage.INDEX:  # indexing is instant and local; never limit it
             total = min(total, limit)
         if not total:
             return
@@ -222,11 +239,21 @@ class Runner:
             self._transient_streak = 0
             self._unavailable_streak.clear()
             self._last_good = video_id
+        if handler.stage is not Stage.INDEX:
             self.log(f"[{i}/{total}] {handler.stage} ok {video_id} {video['author'] or ''}".rstrip())
         return True
 
     def _on_error(self, handler: Handler, video: sqlite3.Row, e: StageError, i: int, total: int) -> None:
         stage, vid = handler.stage, video["video_id"]
+        if e.kind is ErrorKind.OFFLINE:
+            # Not the video's fault: don't burn an attempt, and don't grind through the queue offline.
+            self._release(stage, vid)
+            raise CircuitOpen(f"{e}. Nothing was lost; run `lk sync` again once you're back online.")
+        if e.kind is ErrorKind.LOGIN_REQUIRED:
+            self._mark_unavailable(stage, vid, e, video_gone=False)
+            self.stats.login_required += 1
+            self.log(f"[{i}/{total}] {stage} login required {vid}: {e}")
+            return
         if e.kind is ErrorKind.TRANSIENT:
             self._transient_streak += 1
             if e.rate_limited:
@@ -248,7 +275,7 @@ class Runner:
                 )
             return
 
-        self._mark_unavailable(stage, vid, e)
+        self._mark_unavailable(stage, vid, e, video_gone=handler.network)
         if e.kind is ErrorKind.UNAVAILABLE:
             self.stats.unavailable += 1
             self._unavailable_streak.append(vid)
@@ -256,7 +283,7 @@ class Runner:
         else:
             self.stats.permanent += 1
             self._unavailable_streak.clear()
-        self.log(f"[{i}/{total}] {stage} unavailable {vid}: {e}")
+        self.log(f"[{i}/{total}] {stage} {'unavailable' if handler.network else 'failed'} {vid}: {e}")
 
     def _check_unavailable_streak(self, handler: Handler, final: bool = False) -> None:
         """Many 'unavailable' in a row: either lots of deleted videos, or a real block.
@@ -272,7 +299,7 @@ class Runner:
             canary = self.conn.execute("SELECT * FROM videos WHERE video_id = ?", (self._last_good,)).fetchone()
             try:
                 self._throttle()
-                handler.prepare(canary)
+                getattr(handler, "probe", handler.prepare)(canary)
                 canary_ok = True
             except StageError:
                 canary_ok = False
@@ -310,9 +337,12 @@ class Runner:
              utcnow(), vid, stage),
         )
 
-    def _mark_unavailable(self, stage: Stage, vid: str, e: StageError) -> None:
+    def _mark_unavailable(self, stage: Stage, vid: str, e: StageError, video_gone: bool = True) -> None:
+        """Permanent failure. Only network stages say anything about the video being gone from TikTok."""
         with transaction(self.conn):
             self._set_state(stage, vid, StageState.FAILED, e)
+            if not video_gone:
+                return
             self.conn.execute(
                 "UPDATE videos SET availability = 'unavailable', updated_at = ? WHERE video_id = ?",
                 (utcnow(), vid),
@@ -340,10 +370,13 @@ class Runner:
         )
 
 
-def retry_failed(conn: sqlite3.Connection, stage: Stage | None = None, include_permanent: bool = False) -> int:
+def retry_failed(conn: sqlite3.Connection, stage: Stage | None = None, include_permanent: bool = False,
+                 login_required_only: bool = False) -> int:
     kinds = [ErrorKind.TRANSIENT.value]
-    if include_permanent:
-        kinds += [ErrorKind.PERMANENT.value, ErrorKind.UNAVAILABLE.value]
+    if login_required_only:
+        kinds = [ErrorKind.LOGIN_REQUIRED.value]
+    elif include_permanent:
+        kinds += [ErrorKind.PERMANENT.value, ErrorKind.UNAVAILABLE.value, ErrorKind.LOGIN_REQUIRED.value]
     args: list[Any] = [StageState.PENDING, utcnow(), StageState.FAILED, *kinds]
     sql = (f"UPDATE stage_status SET state = ?, attempts = 0, next_attempt_at = NULL, updated_at = ? "
            f"WHERE state = ? AND error_kind IN ({','.join('?' * len(kinds))})")
@@ -357,3 +390,27 @@ def retry_failed(conn: sqlite3.Connection, stage: Stage | None = None, include_p
                 "UPDATE videos SET availability = 'unknown' WHERE availability = 'unavailable' AND video_id IN "
                 "(SELECT video_id FROM stage_status WHERE state = 'pending')")
     return n
+
+
+def plan_media(conn: sqlite3.Connection, lists: list[str]) -> int:
+    """Queue downloads for videos in `lists` whose metadata is done and that have no media stage yet.
+
+    Reconciling (rather than queuing inside the metadata stage) means changing
+    `media.lists` in config.toml, or a video being added to favorites later,
+    is picked up by the next `lk sync` automatically.
+    """
+    if not lists:
+        return 0
+    marks = ",".join("?" * len(lists))
+    with transaction(conn):
+        return conn.execute(
+            f"""INSERT INTO stage_status (video_id, stage, state, updated_at)
+                SELECT m.video_id, ?, ?, ? FROM stage_status m
+                JOIN videos v USING (video_id)
+                WHERE m.stage = ? AND m.state = ? AND v.availability != 'unavailable'
+                  AND m.video_id IN (SELECT video_id FROM saves WHERE list IN ({marks}))
+                  AND NOT EXISTS (SELECT 1 FROM stage_status x
+                                  WHERE x.video_id = m.video_id AND x.stage = ?)""",
+            (Stage.MEDIA, StageState.PENDING, utcnow(), Stage.METADATA, StageState.DONE,
+             *lists, Stage.MEDIA),
+        ).rowcount

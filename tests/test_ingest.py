@@ -83,5 +83,21 @@ def test_failed_ingest_rolls_back(conn):
 
 def test_migrations_idempotent(cfg, conn):
     from lostknowledge import db
-    assert db.migrate(conn) == 1
+    assert db.migrate(conn) == 3
     db.connect(cfg.db_path).close()
+
+
+def test_split_sql_respects_string_literals():
+    from lostknowledge.db import _split_sql
+    sql = "-- comment; here\nUPDATE t SET a = 'x;y';\nSELECT 1;\n"
+    assert _split_sql(sql) == ["UPDATE t SET a = 'x;y';", "SELECT 1;"]
+
+
+def test_ansi_cleanup_migration(conn):
+    conn.execute("INSERT INTO videos (video_id, url, first_seen_at, updated_at) VALUES ('1','u','n','n')")
+    conn.execute("INSERT INTO stage_status (video_id, stage, state, last_error, updated_at) VALUES "
+                 "('1','metadata','failed', char(27)||'[0;31mERROR:'||char(27)||'[0m [TikTok] 1: You do not have permission', 'n')")
+    conn.execute("DELETE FROM schema_version WHERE version = 3")
+    from lostknowledge.db import migrate
+    migrate(conn)
+    assert conn.execute("SELECT last_error FROM stage_status").fetchone()[0] == "You do not have permission"

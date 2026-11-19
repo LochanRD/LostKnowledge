@@ -8,12 +8,13 @@ A local, private, searchable archive of the TikToks you've saved.
 - **Local and private:** all data stays on the user's machine. No accounts, no cloud.
 - **Reliable:** every step can be resumed and safely re-run. A crash or a network blip never corrupts or loses data.
 - **Survive link rot:** videos get deleted or made private. Once something is archived, it stays archived.
-- **Pluggable sources:** the export backfill comes first. Live capture (a scraper) plugs into the same pipeline later.
+- **Pluggable sources:** the export is the supported source. An optional live-capture source (a scraper)
+  could plug into the same pipeline later, but nothing depends on it.
 
 ## Non-goals (for now)
 
-- Live capture / scraper (a future source; see [Future: live capture](#future-live-capture)).
-- Web UI (the CLI comes first).
+- Live capture / scraper (optional and not planned; see [Keeping the archive current](#keeping-the-archive-current)).
+- Web UI before the pipeline is done (planned as M4: React + FastAPI).
 - Semantic / embedding search (FTS5 first; embeddings later).
 - Multi-user or hosted deployments.
 
@@ -28,7 +29,7 @@ A local, private, searchable archive of the TikToks you've saved.
 │  (backfill)  │  ├──▶ │  dedupe  │───▶ │ (yt-dlp) │   │(yt-dlp) │   │ (whisper)  │   │         │   │ query │
 ├──────────────┤  │    │  upsert  │     └──────────┘   └─────────┘   └────────────┘   └─────────┘   └───────┘
 │ ScraperSource│──┘    └──────────┘
-│   (future)   │
+│  (optional)  │
 └──────────────┘
 ```
 
@@ -70,8 +71,8 @@ One data directory, `~/.lostknowledge/` by default (configurable, never inside t
   lk.db                  # SQLite (WAL mode)
   exports/<sha256>/      # raw imported exports, kept immutable for re-parsing
   media/<video_id>.mp4   # downloaded video (optional, on by default)
-  media/<video_id>.m4a   # extracted audio for transcription
-  thumbs/<video_id>.jpg
+  media/<video_id>.jpg   # thumbnail
+  config.toml            # optional user settings (media lists, whisper model)
   raw/<video_id>.info.json  # full yt-dlp metadata, kept so we can re-derive fields later
 ```
 
@@ -161,6 +162,12 @@ Every stage is a function `run(video) -> Result` with these guarantees:
   - `permanent` (private post/account, "video not available"): marked `failed` and the video set to
     `unavailable`. Not retried automatically (`lk retry --permanent` overrides this).
   - `unavailable` (TikTok status 10204): like permanent, but guarded by the canary check below.
+  - `login_required` (age-restricted: "may not be comfortable for some audiences. Log in"): fails
+    on the first try, **without** marking the video unavailable (it exists). Fixable with browser
+    cookies, below; `lk retry --login-required` re-queues just these.
+  - `offline` (DNS failure, network unreachable): the machine is offline, not the video. The claim is
+    released without counting an attempt and the run stops. (Before this, an outage during a long
+    run slowly used up the retries of every video it touched.)
 - **Two-phase handlers:** `prepare()` does the slow/network work outside any transaction, and
   `apply()` writes the DB in one transaction together with the status change. A slow request never
   holds the database lock (so a future scraper can ingest at the same time), and a crash never leaves a
@@ -171,10 +178,23 @@ Every stage is a function `run(video) -> Result` with these guarantees:
 
 | Stage | Tool | Output | Notes |
 |---|---|---|---|
-| `metadata` | `yt-dlp` (no download) | `videos` columns, `raw/*.info.json` (signed URLs stripped) | ~2s/video. Runs for everything first so the archive is useful quickly. Thumbnails come in M3. |
-| `media` | `yt-dlp` | `media/*.mp4`, `*.m4a` | Runs early, before videos disappear. Video download can be turned off (audio only). |
-| `transcribe` | `faster-whisper` (local) | `transcripts` | CPU/GPU heavy; runs separately. Model name is stored. |
-| `index` | SQLite FTS5 | `search` row | Rebuilt from the tables, so it can always be regenerated. |
+| `metadata` | `yt-dlp` (no download) | `videos` columns, `raw/*.info.json` (signed URLs stripped) | ~2s/video. Runs for everything first so the archive is useful quickly. |
+| `media` | `yt-dlp` | `media/*.mp4` + `*.jpg` thumbnail | Lists from `config.toml` (default favorites). H.264 preferred so browsers can play it, shorter side ≤720. ~3 MB/video. |
+| `transcribe` | `faster-whisper` (local, optional extra) | `transcripts` (+ timed segments) | Audio decoded with PyAV directly from the mp4. MPS on Apple Silicon, CPU fallback. Model name stored. |
+
+**Browser cookies (opt-in):** `[tiktok] cookies_from_browser = "chrome"` makes yt-dlp use the
+user's own TikTok login (needed only for age-restricted posts). Off by default. `lk sync` loads the
+cookies once up front, so a denied Keychain prompt or missing browser is one clear error instead of a
+failure per video. With browser impersonation on, yt-dlp builds the cookie jar inside `YoutubeDL()`
+itself, so the constructor has to be inside the error handling too. Cookies are read locally and
+only sent to tiktok.com.
+
+**Queuing media:** a `plan_media` step runs before the media stage and queues every video in the
+configured lists whose metadata is done. Because it reconciles instead of queuing once, changing
+`media.lists` or a video becoming a favorite later is picked up by the next `lk sync`.
+**Local failures** (corrupt file, decode error) fail only that stage; they never mark the video as
+unavailable on TikTok.
+| `index` | SQLite FTS5 | `search` row | Runs after **every** stage and whenever a run stops, so a run stopped midway leaves everything done so far searchable. Rebuildable from the tables. |
 
 ### Rate limiting
 
@@ -198,6 +218,14 @@ than being fast: a 2,000-video backfill finishing overnight is fine.
 - `uploader` = @handle, `channel` = display name, `track`/`artist` = sound.
 - 4 of the 6 oldest (2020) favorites returned 10204; one recent favorite returned an unknown
   status 10240 (cause not confirmed: possibly a photo post).
+- Formats: h264 and h265 (`bytevc1`) mp4s at 540/720/1080, plus an audio-only mp3. TikTok reports
+  portrait height as the large number (720p = 720×1280), so `height<=720` matches nothing; use
+  `format_sort` `res:720` (shorter side) and `vcodec:h264`.
+- Thumbnails download as `<id>.image` (actually JPEG) and are renamed by checking magic bytes.
+- yt-dlp warns without browser impersonation; the `curl-cffi` extra enables it and is used when present.
+- faster-whisper 1.2.1 breaks with PyAV ≥ 19 (`metadata_errors` argument removed), so we decode
+  audio ourselves.
+- Whisper `small`: ~0.25–0.45× realtime on an M-series Mac (MPS ~2× faster than CPU).
 - **oEmbed is useless as a fallback:** it returns a generic embed with no title or author for every
   ID, including deleted ones.
 
@@ -239,7 +267,7 @@ Likes and Favorites
   going back only ~11 months, while favorites went back 6 years. Favorites look uncapped.
   `lk import` warns when it sees exactly 6,000 likes.
 - **Collections:** the export only lists collection names, not which videos are in them. Getting
-  collection membership needs the future scraper source.
+  collection membership would need the optional scraper source.
 - A full ("all data") export probably nests this section under a parent key (e.g. `Your Activity`),
   which is why the parser searches for sections instead of using fixed paths.
 
@@ -322,26 +350,37 @@ tests/
 
 ---
 
-## Future: live capture
+## Keeping the archive current
 
-A `ScraperSource` will implement the same `Source` protocol and call `ingest()`. Nothing
-downstream changes. Requirements to keep in mind now:
+**Supported path: re-export periodically.** Request a new export every few weeks, then
+`lk import <new.zip>` and `lk sync`. The import adds only new saves (dedupe by video ID; same file =
+no-op) and never deletes anything that was un-saved, so the archive only grows.
+
+Limits of that path (they come from TikTok's export, not the tool):
+
+- New saves show up only after the export is ready (hours to days).
+- Likes are capped at the most recent 6,000; favorites aren't capped.
+- Collection membership isn't included (names only).
+
+### Optional: live capture (not planned)
+
+If someone builds a scraper, it would be a `ScraperSource` implementing the same `Source` protocol
+and calling `ingest()`; nothing downstream changes. Notes for whoever does it:
 
 - `Capture.source = "scraper"`. Provenance per source is already kept in `saves`.
-- Incremental: stop paging once it reaches a video it has already ingested (needs a quick
-  "seen?" lookup, which `videos` already gives us).
-- May produce richer data than the export (caption, author) and could pre-fill `metadata`.
-- Probably long-running (scheduled or daemon). The pipeline runner must tolerate ingest
-  happening at the same time as `sync` (SQLite WAL + short transactions).
-- Collections: the export has collection names but not which videos are in them, so the scraper is
-  the only way to get that. `saves.list` already supports `collection:<name>`.
-- Likes older than the export's 6,000-like cap can only be recovered by the scraper.
-- Auth/session handling stays inside the scraper source, never in core.
+- Incremental: stop paging once it reaches an already-ingested video.
+- Must tolerate running at the same time as `sync` (WAL + short transactions; network work is
+  already outside transactions).
+- Could recover collection membership and likes beyond the 6,000 cap.
+- Auth: reuse the `cookies_from_browser` setting rather than handling credentials.
 
 ## Milestones
 
 1. ✅ **M1: Import:** project scaffold, schema/migrations, URL→ID, export parser + fixtures, `lk import`, `lk status`.
 2. ✅ **M2: Metadata + search:** pipeline runner, `metadata` stage, FTS index, `lk search`, `lk show`, `lk retry`, `lk reindex`.
-3. **M3: Media + transcripts:** `media` and `transcribe` stages; transcripts in search with timestamps.
-4. **M4: Polish for OSS:** README, install docs, `lk retry`, CI.
-5. **Later:** web UI, embeddings, LLM summaries, scraper source.
+3. ✅ **M3: Media + transcripts:** `media` and `transcribe` stages, `config.toml`; transcripts in search with timestamps.
+4. **M4: Web UI:** FastAPI JSON API over the existing search/status code + a React frontend
+   (search, filters, thumbnails, local video playback that jumps to the spoken timestamp, sync status).
+   `lk serve` binds to localhost only.
+5. **M5: Polish for OSS:** install docs, CI, packaging.
+6. **Later:** embeddings / semantic search, LLM summaries. Optional: scraper source (live capture).

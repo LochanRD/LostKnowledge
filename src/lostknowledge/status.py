@@ -15,6 +15,9 @@ class Status:
     stages: dict[str, dict[str, int]] = field(default_factory=dict)
     availability: dict[str, int] = field(default_factory=dict)
     searchable: int = 0
+    media_files: int = 0
+    media_bytes: int = 0
+    transcripts: int = 0
     imports: list[tuple[str, str]] = field(default_factory=list)
     disk_bytes: int = 0
 
@@ -47,6 +50,9 @@ def get_status(conn: sqlite3.Connection, home: Path) -> Status:
         availability={r["availability"]: r["n"] for r in q(
             "SELECT availability, COUNT(*) AS n FROM videos GROUP BY availability")},
         searchable=conn.execute("SELECT COUNT(*) FROM search").fetchone()[0],
+        media_files=conn.execute("SELECT COUNT(*) FROM videos WHERE media_path IS NOT NULL").fetchone()[0],
+        media_bytes=conn.execute("SELECT COALESCE(SUM(media_bytes), 0) FROM videos").fetchone()[0],
+        transcripts=conn.execute("SELECT COUNT(*) FROM transcripts WHERE text != ''").fetchone()[0],
         imports=[(r["imported_at"], r["filename"]) for r in q(
             "SELECT imported_at, filename FROM imports ORDER BY imported_at"
         )],
