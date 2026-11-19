@@ -49,6 +49,10 @@ class CircuitOpen(Exception):
     """Stop the run: TikTok looks like it is blocking or failing everything."""
 
 
+class StopRequested(Exception):
+    """The caller asked the run to stop (e.g. the Stop button in the web UI)."""
+
+
 @dataclass
 class RunStats:
     done: dict[str, int] = field(default_factory=dict)
@@ -64,6 +68,8 @@ class RunStats:
 
 
 Log = Callable[[str], None]
+# progress(stage, done, total): called when a stage starts (done=0) and after each video
+Progress = Callable[[Stage, int, int], None]
 
 
 def _iso(dt: datetime) -> str:
@@ -82,6 +88,8 @@ class Runner:
         log: Log = lambda _msg: None,
         rng: random.Random | None = None,
         planner: Callable[[Stage], int] | None = None,
+        should_stop: Callable[[], bool] | None = None,
+        progress: Progress | None = None,
     ):
         self.conn = conn
         self.handlers = {h.stage: h for h in handlers}
@@ -91,6 +99,9 @@ class Runner:
         self.log = log
         self.rng = rng or random.Random()
         self.planner = planner
+        self.should_stop = should_stop
+        self.progress = progress
+        self._finishing = False  # final indexing after a stop ignores further stop requests
         self.stats = RunStats()
         self._penalty = 1.0
         self._last_network: float | None = None
@@ -129,7 +140,10 @@ class Runner:
             self.stats.stopped = str(e)
         except KeyboardInterrupt:
             self.stats.stopped = "interrupted"
+        except StopRequested:
+            self.stats.stopped = "stopped"
         if self.stats.stopped and index:
+            self._finishing = True
             try:
                 self._run_stage(Stage.INDEX, lists, None)
             except KeyboardInterrupt:
@@ -182,17 +196,28 @@ class Runner:
         if not total:
             return
         self.log(f"{stage}: {total} to process")
+        self._report(stage, 0, total)
         processed = 0
         while processed < total:
             batch = self._next_batch(stage, lists, n=min(200, total - processed))
             if not batch:
                 break
             for video_id in batch:
+                if self.should_stop and not self._finishing and self.should_stop():
+                    raise StopRequested
                 if self._process(handler, video_id, processed + 1, total):
                     processed += 1
+                    self._report(stage, processed, total)
                 if processed >= total:
                     break
         self._check_unavailable_streak(handler, final=True)
+
+    def _report(self, stage: Stage, done: int, total: int) -> None:
+        if self.progress:
+            try:
+                self.progress(stage, done, total)
+            except Exception:  # a broken progress display must never break the sync
+                pass
 
     def _claim(self, stage: Stage, video_id: str) -> sqlite3.Row | None:
         with transaction(self.conn):

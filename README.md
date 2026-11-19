@@ -4,27 +4,37 @@ Access and summarize all your tiktok saved videos! Anything you saved for later,
 ## Status
 
 Early development. Importing your export, fetching captions/creators, downloading favorites, local
-transcription, and search across all of it work. A web UI is next. See [docs/DESIGN.md](docs/DESIGN.md).
+transcription, search across all of it, and a local web UI work. See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Quick start
 
-1. In the TikTok app: **Settings and privacy → Account → Download your data**, choose **JSON**
-   and the *Likes and Favorites* (activity) data. Download the `.zip` when it's ready.
-2. Install and import:
+```sh
+uv sync --extra transcribe      # drop --extra transcribe to skip speech-to-text
+uv run lk serve                 # opens http://localhost:8765
+```
 
-   ```sh
-   uv sync --extra transcribe      # drop --extra transcribe to skip speech-to-text
-   uv run lk import ~/Downloads/TikTok_Data_XXXX.zip
-   uv run lk sync            # details → download → transcribe → index; Ctrl-C and resume any time
-   uv run lk search ramen seattle
-   uv run lk status
-   ```
+The app walks you through it: request your data from TikTok, drop the export file in, and press
+**Start processing**. Your favorites appear as they're processed (details → download →
+transcription), and you can stop and resume anytime. Later, use **Import** in the top bar to add a
+newer export.
 
-   `lk sync` does favorites first (newest first), then likes. Use `--list favorites` to skip likes,
-   or `--limit 50` for a quick trial. Other commands: `lk show <id>`, `lk retry`, `lk reindex`.
+Search covers captions, hashtags, creators **and what's said in the video**; opening a result
+starts the video where the words are spoken.
 
-   Search covers captions, hashtags, creators **and what's said in the video**, and tells you
-   when the words are spoken (`said at 0:13`).
+### Command line
+
+Everything the app does is also available in the terminal:
+
+```sh
+uv run lk import ~/Downloads/TikTok_Data_XXXX.zip
+uv run lk sync --list favorites   # Ctrl-C and resume any time; --limit 50 for a quick trial
+uv run lk search ramen seattle
+uv run lk status
+```
+
+The CLI also handles likes (`lk sync` without `--list`), which the web app leaves out. Other
+commands: `lk show <id>`, `lk retry`, `lk reindex`. A sync started in the terminal and one started
+in the app can't run at the same time.
 
 ### Settings (optional)
 
@@ -59,9 +69,25 @@ uv run lk sync
 Everything is stored locally in `~/.lostknowledge/` (override with `--home` or `LK_HOME`).
 Nothing leaves your machine.
 
+### Web UI
+
+`lk serve` opens a local web app for your **favorites** (likes stay available in the CLI): search
+as you type, filter by creator, and play your downloaded copies. Results from transcripts show when the words are spoken, and opening one starts
+the video right there. It only listens on `127.0.0.1` and rejects requests for any other host name,
+so nothing on your network (or a malicious website) can reach it.
+
 ## Development
 
 ```sh
-uv sync
+uv sync --extra transcribe
 uv run pytest
+```
+
+The frontend lives in `web/` (React + TypeScript + Vite). Its production build is committed to
+`src/lostknowledge/web/static/`, so users don't need Node. While working on it:
+
+```sh
+uv run lk serve --no-open          # API on :8765
+cd web && npm install && npm run dev   # UI on :5173 with hot reload, proxying /api
+npm run build                      # rebuild the bundled UI before committing
 ```

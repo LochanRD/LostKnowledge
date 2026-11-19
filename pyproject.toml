@@ -6,7 +6,9 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = [
+    "fastapi>=0.165.0",
     "typer>=0.12",
+    "uvicorn>=0.54.0",
     "yt-dlp[curl-cffi]>=2026.10.26",
 ]
 
@@ -19,7 +21,10 @@ transcribe = [
 ]
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "httpx>=0.28.1",
+    "pytest>=8",
+]
 
 [build-system]
 requires = ["hatchling"]

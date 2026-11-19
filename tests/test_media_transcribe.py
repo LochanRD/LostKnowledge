@@ -224,6 +224,9 @@ def test_sync_rejects_bad_browser(tmp_path, export_path):
     from lostknowledge.cli import app
     home = tmp_path / "h"
     home.mkdir()
+    r = CliRunner().invoke(app, ["sync", "--home", str(home)])
+    assert r.exit_code == 1 and "Nothing imported yet" in r.output
+    CliRunner().invoke(app, ["import", str(export_path), "--home", str(home)])
     (home / "config.toml").write_text('[tiktok]\ncookies_from_browser = "netscape"\n')
     r = CliRunner().invoke(app, ["sync", "--home", str(home)])
     assert r.exit_code == 1 and "unsupported browser" in r.output

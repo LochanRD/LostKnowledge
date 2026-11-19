@@ -350,6 +350,57 @@ tests/
 
 ---
 
+## Web UI
+
+`lk serve` runs FastAPI (`lostknowledge/web/app.py`) serving a JSON API and the built React app.
+
+**Favorites only.** The UI is a favorites archive: every endpoint is scoped server-side to
+videos saved as favorites (`SCOPE` in `app.py`). Likes stay in the database and the CLI still
+searches them, but no request parameter can surface them in the web UI.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/search?q=&author=&limit=&offset=` | Ranked search; empty `q` browses favorites newest first. Returns `total` for paging. |
+| `GET /api/videos/{id}` | Details, saves, transcript with timed segments |
+| `GET /api/videos/{id}/video`, `/thumb` | Local media; video supports HTTP Range (seeking) |
+| `GET /api/creators`, `/api/status` | Creator filter suggestions, archive counts |
+| `GET /api/setup` | First-run state: imported?, favorites vs. processed, pending per stage, job state |
+| `POST /api/import` | Upload an export as the raw request body (`X-Filename` header); reuses `import_export` |
+| `POST /api/sync/start`, `/stop`; `GET /api/sync` | Background sync of favorites with live progress |
+
+**First run & background sync.** With nothing imported, the UI shows a guided setup (how to
+request the export, a drop zone, then "Start processing" with a time/disk estimate). The sync
+runs in a server thread (`web/jobs.py`) with its own DB connection and the same file lock as
+`lk sync`, so the CLI and UI never run at once. It reuses the CLI's setup
+(`pipeline/setup.py`) and the runner's `should_stop` / `progress` hooks: Stop behaves exactly
+like Ctrl-C (claims released, search index updated), and stopping the server stops the sync
+between videos. The UI polls `/api/sync` while it runs and refreshes the grid as favorites gain
+details, thumbnails and transcripts.
+
+**Cross-site protection for state changes.** The Host check stops DNS rebinding, but a
+malicious page can still make the browser *send* a simple POST to `localhost:8765`. So import,
+start and stop require an `X-LostKnowledge: 1` header (other sites can't add custom headers
+without a CORS preflight, which this server never approves) and, when present, a localhost
+`Origin`. Uploads are capped at 512 MB, written to a temp dir under a sanitized name, and
+deleted after import.
+
+- **Highlights are data, not markup.** FTS5 `snippet()` uses control characters `\x02`/`\x03`
+  as markers, which the API turns into `[{text, hit}]` parts. A caption containing `[` or `<` can
+  never be mistaken for a highlight or injected as HTML; React renders the parts as text.
+- **Security:** the server binds to `127.0.0.1`, and `TrustedHostMiddleware` rejects any Host
+  header other than localhost. That blocks DNS rebinding (a website pointing its own domain at
+  127.0.0.1 to read the API from your browser). Media is served by video ID, and the resolved file
+  must sit inside `media/`, so a request can't read arbitrary files. Requests use read-only
+  SQLite connections (migrations run once at startup).
+- **Frontend:** React 19 + TypeScript + Vite, no UI library. The app's state (query, list,
+  creator, open video) lives in the URL, so refresh, back/forward and bookmarks work. Infinite
+  scroll, stale requests cancelled with `AbortController`, native `<dialog>` for the player
+  (Esc / focus trap for free), ←/→ moves between results. Light/dark from the OS setting.
+- Opening a result seeks the video to the start of the transcript line that matched. The
+  position may arrive after the video loads (opening a shared URL before results finish), so the
+  seek runs when either becomes ready, once per video.
+- The build output (~210 KB) is committed so `uv sync` users don't need Node.
+
 ## Keeping the archive current
 
 **Supported path: re-export periodically.** Request a new export every few weeks, then
@@ -379,8 +430,7 @@ and calling `ingest()`; nothing downstream changes. Notes for whoever does it:
 1. ✅ **M1: Import:** project scaffold, schema/migrations, URL→ID, export parser + fixtures, `lk import`, `lk status`.
 2. ✅ **M2: Metadata + search:** pipeline runner, `metadata` stage, FTS index, `lk search`, `lk show`, `lk retry`, `lk reindex`.
 3. ✅ **M3: Media + transcripts:** `media` and `transcribe` stages, `config.toml`; transcripts in search with timestamps.
-4. **M4: Web UI:** FastAPI JSON API over the existing search/status code + a React frontend
-   (search, filters, thumbnails, local video playback that jumps to the spoken timestamp, sync status).
-   `lk serve` binds to localhost only.
+4. ✅ **M4: Web UI:** FastAPI JSON API over the existing search/status code + a React frontend
+   (search, filters, thumbnails, local video playback that jumps to the spoken timestamp).
 5. **M5: Polish for OSS:** install docs, CI, packaging.
 6. **Later:** embeddings / semantic search, LLM summaries. Optional: scraper source (live capture).

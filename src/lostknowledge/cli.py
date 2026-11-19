@@ -80,66 +80,38 @@ def sync(
     Stages run in order: metadata (all saves) → media → transcribe (lists set in
     config.toml, default favorites) → index.
     """
-    from lostknowledge.pipeline.index import IndexStage
-    from lostknowledge.pipeline.media import MediaStage
-    from lostknowledge.pipeline.metadata import MetadataStage
-    from lostknowledge.pipeline.runner import RunConfig, Runner, plan_media
-    from lostknowledge.pipeline.transcribe import TranscribeStage, transcription_available
-    from lostknowledge.settings import Settings, SettingsError
+    from lostknowledge.pipeline.runner import RunConfig, Runner
+    from lostknowledge.pipeline.setup import SetupError, build_sync
 
     cfg, conn = _open(home)
-    try:
-        settings = Settings.load(cfg.home)
-    except SettingsError as e:
-        typer.secho(f"Error in config: {e}", fg="red", err=True)
+    if not conn.execute("SELECT 1 FROM imports LIMIT 1").fetchone():
+        typer.secho("Nothing imported yet. Import your TikTok export first:\n"
+                    "  lk import ~/Downloads/TikTok_Data_XXXX.zip\n"
+                    "or use the web UI: lk serve", fg="yellow")
         raise typer.Exit(1)
-    from lostknowledge.pipeline.ytdlp import CookieError, check_browser_cookies, parse_browser_spec
-
     try:
-        cookies = parse_browser_spec(settings.cookies_from_browser)
-    except ValueError as e:
-        typer.secho(f"Error in config: tiktok.cookies_from_browser: {e}", fg="red", err=True)
+        setup = build_sync(cfg, conn, stage)
+    except SetupError as e:
+        typer.secho(f"Error: {e}", fg="red", err=True)
         raise typer.Exit(1)
-    if cookies and stage is not None and not {Stage.METADATA, Stage.MEDIA} & set(stage):
-        cookies = None  # local-only run; don't touch the browser
-    if cookies:
-        try:
-            logged_in = check_browser_cookies(cookies)
-        except CookieError as e:
-            typer.secho(f"Error: {e}\nFix access, or remove tiktok.cookies_from_browser from config.toml.",
-                        fg="red", err=True)
-            raise typer.Exit(1)
-        if logged_in:
-            typer.echo(f"Using your TikTok login from {cookies[0]}.")
-        else:
-            typer.secho(f"No TikTok login found in {cookies[0]}; age-restricted posts will still fail. "
-                        "Log in to tiktok.com in that browser first.", fg="yellow")
-
-    handlers = [MetadataStage(cfg.raw_dir, cookies=cookies),
-                MediaStage(cfg.home, settings.media_max_res, cookies=cookies), IndexStage()]
-    if transcription_available():
-        handlers.append(TranscribeStage(cfg.home, settings.transcribe_model,
-                                        settings.transcribe_device, settings.transcribe_language))
-    elif stage is None or Stage.TRANSCRIBE in stage:
-        typer.secho("Transcription is off: install it with `uv sync --extra transcribe`.", fg="yellow")
-
-    def planner(s: Stage) -> int:
-        return plan_media(conn, settings.media_lists) if s is Stage.MEDIA else 0
+    for level, msg in setup.notes:
+        typer.secho(msg, fg="yellow" if level == "warning" else None)
+    cookies = setup.browser
 
     try:
         with sync_lock(cfg.home):
             runner = Runner(
                 conn,
-                handlers,
+                setup.handlers,
                 RunConfig(base_delay=delay),
                 log=(lambda _m: None) if quiet else typer.echo,
-                planner=planner,
+                planner=setup.planner,
             )
             if n := runner.recover():
                 typer.echo(f"Recovered {n} item(s) left running by an interrupted sync.")
             stats = runner.run(stage, lists=[l.value for l in lists] if lists else None, limit=limit)
     except AlreadyRunning:
-        typer.secho("Another `lk sync` is already running.", fg="yellow", err=True)
+        typer.secho("Another sync is already running (in a terminal or the web UI).", fg="yellow", err=True)
         raise typer.Exit(2)
 
     done = ", ".join(f"{k} {v}" for k, v in stats.done.items()) or "nothing"
@@ -245,6 +217,32 @@ def reindex(home: HomeOpt = None) -> None:
 
 
 @app.command()
+def serve(
+    port: Annotated[int, typer.Option(help="Port on 127.0.0.1.")] = 8765,
+    open_browser: Annotated[bool, typer.Option("--open/--no-open", help="Open the UI in your browser.")] = True,
+    home: HomeOpt = None,
+) -> None:
+    """Start the local web UI (only reachable from this computer)."""
+    import threading
+    import webbrowser
+
+    import uvicorn
+
+    from lostknowledge.web.app import create_app, static_dir
+
+    cfg = Config.load(home)
+    cfg.ensure_dirs()
+    url = f"http://localhost:{port}"
+    if not (static_dir() / "index.html").exists():
+        typer.secho("The UI isn't built yet; serving the API only. Build it with: "
+                    "cd web && npm install && npm run build", fg="yellow")
+    typer.echo(f"LostKnowledge running at {url}  (Ctrl-C to stop)")
+    if open_browser:
+        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    uvicorn.run(create_app(cfg), host="127.0.0.1", port=port, log_level="warning")
+
+
+@app.command()
 def status(home: HomeOpt = None) -> None:
     """Show what's in the archive and what's left to process."""
     cfg, conn = _open(home)
@@ -267,6 +265,9 @@ def status(home: HomeOpt = None) -> None:
             parts = ", ".join(f"{k} {v}" for k, v in sorted(states.items()))
             typer.echo(f"  {stage:<10} {parts}")
     typer.echo(f"Imports: {len(s.imports)}" + (f" (last: {s.imports[-1][1]} at {s.imports[-1][0]})" if s.imports else ""))
+    if not s.imports:
+        typer.secho("Nothing imported yet: run `lk import <export.zip>`, or `lk serve` for guided setup.",
+                    fg="yellow")
 
 
 if __name__ == "__main__":

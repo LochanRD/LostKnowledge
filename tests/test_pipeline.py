@@ -291,3 +291,34 @@ def test_login_required_fails_fast_without_marking_gone(cfg, imported):
     assert imported.execute("SELECT availability FROM videos WHERE video_id=?", (FAV_MID,)).fetchone()[0] == "unknown"
     assert retry_failed(imported) == 0
     assert retry_failed(imported, include_permanent=True) == 1
+
+
+def test_should_stop_stops_between_videos_and_still_indexes(cfg, imported):
+    fetch = FakeFetch()
+    calls = {"n": 0}
+    def should_stop():
+        calls["n"] += 1
+        return calls["n"] > 2  # allow two videos, then stop
+    r = Runner(imported, [MetadataStage(cfg.raw_dir, fetch), IndexStage()], RunConfig(base_delay=0),
+               sleep=lambda s: None, now=lambda: T0, should_stop=should_stop)
+    stats = r.run()
+    assert stats.stopped == "stopped"
+    assert stats.done == {"metadata": 2, "index": 2}  # final indexing ran despite the stop
+    assert len(fetch.calls) == 2
+
+
+def test_progress_reports(cfg, imported):
+    seen = []
+    r = Runner(imported, [MetadataStage(cfg.raw_dir, FakeFetch()), IndexStage()], RunConfig(base_delay=0),
+               sleep=lambda s: None, now=lambda: T0, progress=lambda s, d, t: seen.append((str(s), d, t)))
+    r.run()
+    assert seen[:5] == [("metadata", 0, 4), ("metadata", 1, 4), ("metadata", 2, 4), ("metadata", 3, 4), ("metadata", 4, 4)]
+    assert ("index", 4, 4) in seen
+
+
+def test_broken_progress_callback_is_ignored(cfg, imported):
+    def boom(*a):
+        raise RuntimeError("ui bug")
+    r = Runner(imported, [MetadataStage(cfg.raw_dir, FakeFetch())], RunConfig(base_delay=0),
+               sleep=lambda s: None, now=lambda: T0, progress=boom)
+    assert r.run().done == {"metadata": 4}

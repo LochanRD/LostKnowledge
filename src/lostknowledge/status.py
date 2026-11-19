@@ -28,7 +28,7 @@ def _dir_size(path: Path) -> int:
     return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
 
 
-def get_status(conn: sqlite3.Connection, home: Path) -> Status:
+def get_status(conn: sqlite3.Connection, home: Path, include_disk: bool = True) -> Status:
     q = lambda sql: conn.execute(sql).fetchall()  # noqa: E731
     lists = {r["list"]: r["n"] for r in q(
         "SELECT list, COUNT(DISTINCT video_id) AS n FROM saves GROUP BY list ORDER BY list"
@@ -56,5 +56,5 @@ def get_status(conn: sqlite3.Connection, home: Path) -> Status:
         imports=[(r["imported_at"], r["filename"]) for r in q(
             "SELECT imported_at, filename FROM imports ORDER BY imported_at"
         )],
-        disk_bytes=_dir_size(home),
+        disk_bytes=_dir_size(home) if include_disk else 0,
     )
