@@ -91,3 +91,7 @@ uv run lk serve --no-open          # API on :8765
 cd web && npm install && npm run dev   # UI on :5173 with hot reload, proxying /api
 npm run build                      # rebuild the bundled UI before committing
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
